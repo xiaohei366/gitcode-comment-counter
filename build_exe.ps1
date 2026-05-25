@@ -5,6 +5,7 @@ Push-Location $ScriptDir
 try {
     python -m PyInstaller `
         --onefile `
+        --noconsole `
         --clean `
         --name gitcode-comment-counter `
         --distpath . `

@@ -40,6 +40,7 @@
 
 - `GitCode 仓库地址`：例如 `https://gitcode.com/openharmony-dotnet/UnrealCSharp`
 - `GitCode Token`：可以从 https://gitcode.com/setting/token-classic 获取
+- `代码量统计分支`：默认 `main`，点击下拉框会按当前仓库和 token 拉取可选分支
 
 点击 `开始统计` 后，工具会输出 Markdown 格式结果。界面不会保存 token。
 
@@ -104,6 +105,12 @@ git@gitcode.com:openharmony-dotnet/UnrealCSharp.git
 .\gitcode-comment-counter.exe --no-code-stats https://gitcode.com/openharmony-dotnet/UnrealCSharp
 ```
 
+指定代码量统计分支：
+
+```powershell
+.\gitcode-comment-counter.exe --branch dev https://gitcode.com/openharmony-dotnet/UnrealCSharp
+```
+
 ## 重新构建 exe
 
 在该目录下执行：
@@ -124,7 +131,7 @@ gitcode-comment-counter.exe
 - `--token` 会出现在命令历史或进程参数中；共享机器上推荐用环境变量、`--token-file` 或 `--prompt-token`。
 - 如果 GitCode API 偶发 SSL 或 5xx 错误，工具会自动重试。
 - 默认会统计 Issue 评论和 PR 评论；如果只关心 PR 评论，可以加 `--no-issues`。
-- 代码量统计基于 GitCode commit detail 的 `stats.additions`、`stats.deletions`、`stats.total` 字段，并按 token 用户的 `login/name/id` 匹配 commit author/committer。
+- 代码量统计基于 GitCode commit detail 的 `stats.additions`、`stats.deletions`、`stats.total` 字段，并按 token 用户的 `login/name/id` 匹配指定分支上的 commit author/committer。
 
 ## License
 

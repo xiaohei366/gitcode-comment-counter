@@ -17,13 +17,14 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
 DEFAULT_BASE_URL = "https://api.gitcode.com"
 DEFAULT_PER_PAGE = 100
 DEFAULT_RETRIES = 4
 TOKEN_HELP_URL = "https://gitcode.com/setting/token-classic"
+ProgressCallback = Callable[[str], None]
 
 
 class GitCodeError(RuntimeError):
@@ -197,7 +198,10 @@ def count_repository_stats(
     repo: RepoRef,
     include_issues: bool,
     include_code_stats: bool,
+    branch: str = "main",
+    progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
+    emit_progress(progress, "正在读取当前 token 用户信息...")
     me = client.get("/user")
     if not isinstance(me, dict):
         raise GitCodeError(f"unexpected /user response shape: {describe_payload(me)}")
@@ -208,10 +212,12 @@ def count_repository_stats(
 
     issue_comments: list[dict[str, Any]] = []
     if include_issues:
+        emit_progress(progress, "正在拉取仓库 Issue 评论...")
         issue_comments = list(client.paged(f"/repos/{repo.owner}/{repo.repo}/issues/comments"))
 
     my_issue_comments = [comment for comment in issue_comments if is_comment_from_user(comment, my_keys)]
 
+    emit_progress(progress, "正在拉取仓库 PR 列表...")
     pulls = list(client.paged(f"/repos/{repo.owner}/{repo.repo}/pulls", {"state": "all"}))
     total_pr_comments = 0
     my_pr_comments = 0
@@ -224,6 +230,7 @@ def count_repository_stats(
             continue
 
         try:
+            emit_progress(progress, f"正在拉取 PR #{number} 评论...")
             comments = list(client.paged(f"/repos/{repo.owner}/{repo.repo}/pulls/{number}/comments"))
         except GitCodeError as exc:
             errors.append({"number": str(number), "error": str(exc)})
@@ -246,6 +253,7 @@ def count_repository_stats(
     return {
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "repo": repo.full_name,
+        "branch": branch,
         "user": {key: me.get(key) for key in ("id", "login", "username", "name") if key in me},
         "pull_requests_seen": len(pulls),
         "issue_comments_total_in_repo": len(issue_comments),
@@ -255,10 +263,17 @@ def count_repository_stats(
         "my_comments_combined": len(my_issue_comments) + my_pr_comments,
         "pr_breakdown": sorted(pr_breakdown, key=lambda item: numeric_sort_key(item.get("number"))),
         "code_contribution": (
-            count_code_contribution(client, repo, my_keys) if include_code_stats else empty_code_contribution()
+            count_code_contribution(client, repo, my_keys, branch=branch, progress=progress)
+            if include_code_stats
+            else empty_code_contribution()
         ),
         "errors": errors,
     }
+
+
+def emit_progress(progress: ProgressCallback | None, message: str) -> None:
+    if progress:
+        progress(message)
 
 
 def empty_code_contribution() -> dict[str, Any]:
@@ -272,9 +287,19 @@ def empty_code_contribution() -> dict[str, Any]:
     }
 
 
-def count_code_contribution(client: GitCodeClient, repo: RepoRef, my_keys: set[str]) -> dict[str, Any]:
+def count_code_contribution(
+    client: GitCodeClient,
+    repo: RepoRef,
+    my_keys: set[str],
+    branch: str = "main",
+    progress: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    branch_name = branch.strip() or "main"
+    emit_progress(progress, f"正在拉取分支 {branch_name} 的提交列表...")
     matched_commits = [
-        commit for commit in client.paged(f"/repos/{repo.owner}/{repo.repo}/commits") if commit_author_keys(commit) & my_keys
+        commit
+        for commit in client.paged(f"/repos/{repo.owner}/{repo.repo}/commits", {"sha": branch_name})
+        if commit_author_keys(commit) & my_keys
     ]
 
     additions = 0
@@ -287,6 +312,7 @@ def count_code_contribution(client: GitCodeClient, repo: RepoRef, my_keys: set[s
         if not sha:
             continue
 
+        emit_progress(progress, f"正在读取提交 {str(sha)[:8]} 的代码量...")
         detail = client.get(f"/repos/{repo.owner}/{repo.repo}/commits/{sha}")
         if not isinstance(detail, dict):
             continue
@@ -324,6 +350,15 @@ def count_code_contribution(client: GitCodeClient, repo: RepoRef, my_keys: set[s
     }
 
 
+def fetch_repository_branches(client: GitCodeClient, repo: RepoRef) -> list[str]:
+    branches: list[str] = []
+    for branch in client.paged(f"/repos/{repo.owner}/{repo.repo}/branches"):
+        name = branch.get("name") if isinstance(branch, dict) else None
+        if isinstance(name, str) and name.strip():
+            branches.append(name.strip())
+    return branches
+
+
 def safe_int(value: Any, default: int = 0) -> int:
     try:
         return int(value)
@@ -349,6 +384,7 @@ def format_markdown(result: dict[str, Any]) -> str:
         f"# GitCode Repository Activity",
         "",
         f"- Repository: `{result['repo']}`",
+        f"- Code stats branch: `{result.get('branch') or 'main'}`",
         f"- User: `{login}`",
         f"- Generated at: `{result['generated_at']}`",
         f"- Pull requests scanned: `{result['pull_requests_seen']}`",
@@ -466,6 +502,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", help="Write output to this file instead of stdout.")
     parser.add_argument("--no-issues", action="store_true", help="Skip repository issue comment counting.")
     parser.add_argument("--no-code-stats", action="store_true", help="Skip commit additions/deletions counting.")
+    parser.add_argument("--branch", default="main", help="Branch used for code contribution counting.")
     parser.add_argument("--gui", action="store_true", help="Open the graphical interface.")
     parser.add_argument("--timeout", type=int, default=45, help="HTTP request timeout in seconds.")
     parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES, help="Retry count for transient API errors.")
@@ -494,6 +531,7 @@ def main(argv: list[str] | None = None) -> int:
             repo,
             include_issues=not args.no_issues,
             include_code_stats=not args.no_code_stats,
+            branch=args.branch,
         )
         output = (
             json.dumps(result, ensure_ascii=False, indent=2) + "\n"
@@ -524,7 +562,7 @@ def configure_console_encoding() -> None:
 def run_gui() -> int:
     try:
         import tkinter as tk
-        from tkinter import messagebox, scrolledtext
+        from tkinter import messagebox, scrolledtext, ttk
         import webbrowser
     except Exception as exc:
         print(f"error: tkinter GUI is unavailable: {exc}", file=sys.stderr)
@@ -561,8 +599,23 @@ def run_gui() -> int:
 
     include_issues_var = tk.BooleanVar(value=True)
     include_code_var = tk.BooleanVar(value=True)
-    tk.Checkbutton(main, text="统计 Issue 评论", variable=include_issues_var).grid(row=5, column=0, sticky="w")
-    tk.Checkbutton(main, text="统计个人提交代码量", variable=include_code_var).grid(row=5, column=1, sticky="w")
+    branch_var = tk.StringVar(value="main")
+    branch_loading = {"value": False}
+    controls_frame = tk.Frame(main)
+    controls_frame.grid(row=5, column=0, columnspan=3, sticky="ew")
+    controls_frame.columnconfigure(0, weight=1)
+    controls_frame.columnconfigure(1, weight=0)
+
+    branch_frame = tk.Frame(controls_frame)
+    branch_frame.grid(row=0, column=0, sticky="w")
+    tk.Label(branch_frame, text="代码量统计分支").pack(side=tk.LEFT)
+    branch_combo = ttk.Combobox(branch_frame, textvariable=branch_var, values=("main",), width=22)
+    branch_combo.pack(side=tk.LEFT, padx=(8, 0))
+
+    options_frame = tk.Frame(controls_frame)
+    options_frame.grid(row=0, column=1, sticky="e")
+    tk.Checkbutton(options_frame, text="统计 Issue 评论", variable=include_issues_var).pack(side=tk.LEFT)
+    tk.Checkbutton(options_frame, text="统计个人提交代码量", variable=include_code_var).pack(side=tk.LEFT, padx=(12, 0))
 
     status_var = tk.StringVar(value="输入 token 和仓库地址后点击“开始统计”。")
     status = tk.Label(main, textvariable=status_var, anchor="w")
@@ -598,18 +651,52 @@ def run_gui() -> int:
         output.delete("1.0", tk.END)
         output.insert(tk.END, text)
 
-    def worker() -> None:
+    def append_output(text: str) -> None:
+        output.insert(tk.END, text)
+        output.see(tk.END)
+
+    def refresh_branches() -> None:
+        if branch_loading["value"]:
+            return
+        repo_text = repo_var.get()
+        token = token_var.get().strip()
         try:
-            repo = parse_repo(repo_var.get())
-            token = token_var.get().strip()
+            repo = parse_repo(repo_text)
+        except ValueError as exc:
+            status_var.set(f"仓库地址无效，无法拉取分支：{exc}")
+            return
+        if not token:
+            status_var.set(f"请输入 token 后再拉取分支，获取地址：{TOKEN_HELP_URL}")
+            return
+
+        status_var.set("正在拉取仓库分支列表...")
+        branch_loading["value"] = True
+
+        def branch_worker() -> None:
+            try:
+                client = GitCodeClient(token)
+                branches = fetch_repository_branches(client, repo)
+                work_queue.put(("branches", branches))
+            except Exception as exc:
+                work_queue.put(("branch_error", str(exc)))
+
+        threading.Thread(target=branch_worker, daemon=True).start()
+
+    branch_combo.bind("<Button-1>", lambda _event: refresh_branches())
+
+    def worker(repo_text: str, token: str, include_issues: bool, include_code: bool, branch: str) -> None:
+        try:
+            repo = parse_repo(repo_text)
             if not token:
                 raise GitCodeError(f"请输入 token，获取地址：{TOKEN_HELP_URL}")
             client = GitCodeClient(token)
             result = count_repository_stats(
                 client,
                 repo,
-                include_issues=include_issues_var.get(),
-                include_code_stats=include_code_var.get(),
+                include_issues=include_issues,
+                include_code_stats=include_code,
+                branch=branch,
+                progress=lambda message: work_queue.put(("progress", message)),
             )
             work_queue.put(("ok", format_markdown(result)))
         except Exception as exc:
@@ -619,7 +706,17 @@ def run_gui() -> int:
         start_button.configure(state=tk.DISABLED)
         status_var.set("正在调用 GitCode API，请等待。仓库 PR/commit 较多时可能需要几十秒。")
         set_output("")
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(
+            target=worker,
+            args=(
+                repo_var.get(),
+                token_var.get().strip(),
+                include_issues_var.get(),
+                include_code_var.get(),
+                branch_var.get().strip() or "main",
+            ),
+            daemon=True,
+        ).start()
 
     def poll() -> None:
         try:
@@ -628,13 +725,27 @@ def run_gui() -> int:
             root.after(150, poll)
             return
 
-        start_button.configure(state=tk.NORMAL)
-        if kind == "ok":
+        if kind == "progress":
+            append_output(f"{payload}\n")
+        elif kind == "branches":
+            branch_loading["value"] = False
+            branches = payload or ["main"]
+            branch_combo.configure(values=branches)
+            if branch_var.get().strip() not in branches:
+                branch_var.set(branches[0])
+            status_var.set(f"已拉取 {len(branches)} 个分支。")
+        elif kind == "branch_error":
+            branch_loading["value"] = False
+            status_var.set("分支拉取失败。")
+            append_output(f"branch error: {payload}\n")
+        elif kind == "ok":
+            start_button.configure(state=tk.NORMAL)
             status_var.set("统计完成。")
             set_output(payload)
         else:
+            start_button.configure(state=tk.NORMAL)
             status_var.set("统计失败。")
-            set_output(f"error: {payload}")
+            append_output(f"error: {payload}\n")
             messagebox.showerror("统计失败", str(payload))
         root.after(150, poll)
 
